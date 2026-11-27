@@ -26,13 +26,25 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bm_queue_store import (
+    CorruptStateError,
+    enqueue_videos_locked,
+    load_queue as _store_load_queue,
+    load_seen as _store_load_seen,
+    save_queue as _store_save_queue,
+    save_seen as _store_save_seen,
+)
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
 PIPELINE_DIR = PROJECT_ROOT / "pipelines" / "brasil_e_mundo"
 CONFIG_PATH = PIPELINE_DIR / "config.json"
 SEEN_PATH = PIPELINE_DIR / "seen_videos.json"
@@ -54,28 +66,19 @@ def load_config() -> dict:
 
 
 def load_seen() -> dict:
-    if SEEN_PATH.exists():
-        return json.loads(SEEN_PATH.read_text(encoding="utf-8"))
-    return {"videos": {}}
+    return _store_load_seen(SEEN_PATH)
 
 
 def save_seen(seen: dict) -> None:
-    SEEN_PATH.write_text(
-        json.dumps(seen, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _store_save_seen(SEEN_PATH, seen)
 
 
 def load_queue() -> list[dict]:
-    if QUEUE_PATH.exists():
-        data = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
-        return data.get("queue", [])
-    return []
+    return _store_load_queue(QUEUE_PATH)
 
 
 def save_queue(queue: list[dict]) -> None:
-    QUEUE_PATH.write_text(
-        json.dumps({"queue": queue}, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _store_save_queue(QUEUE_PATH, queue)
 
 
 def fetch_feed(rss_url: str) -> list[dict]:
@@ -178,13 +181,27 @@ def is_interview(title: str) -> bool:
     return False
 
 
+def _check_dedup(title: str, seen: dict, queue: list[dict], vid: str) -> tuple[bool, str]:
+    try:
+        from bm_dedup import check_video_duplicate
+        return check_video_duplicate(
+            title,
+            seen_videos=seen,
+            queue=queue,
+            current_video_id=vid,
+        )
+    except Exception as exc:
+        print(f"  ⚠️  Falha na verificação de dedup: {exc}")
+        return False, ""
+
+
 def enqueue_video(
     queue: list[dict],
     seen: dict,
     video: dict,
     source: str = "monitor",
 ) -> bool:
-    """Adiciona vídeo à fila se não for duplicata."""
+    """Adiciona vídeo à fila em memória se não for duplicata."""
     vid = video["video_id"]
 
     # Já visto por ID?
@@ -196,19 +213,10 @@ def enqueue_video(
         return False
 
     # Checagem de duplicata por título (Issue 8: evita vídeos duplicados como 'LULA confisca CELULAR de VORCARO')
-    try:
-        from bm_dedup import check_video_duplicate
-        is_dup, reason = check_video_duplicate(
-            video.get("title", ""),
-            seen_videos=seen,
-            queue=queue,
-            current_video_id=vid,
-        )
-        if is_dup:
-            print(f"  ⚠️  Duplicata detectada ({reason}) — ignorando vídeo {vid}")
-            return False
-    except Exception as exc:
-        print(f"  ⚠️  Falha na verificação de dedup: {exc}")
+    is_dup, reason = _check_dedup(video.get("title", ""), seen, queue, vid)
+    if is_dup:
+        print(f"  ⚠️  Duplicata detectada ({reason}) — ignorando vídeo {vid}")
+        return False
 
     queue.append(
         {
@@ -241,10 +249,14 @@ def main():
     args = parser.parse_args()
 
     config = load_config()
-    seen = load_seen()
-    queue = load_queue()
+    try:
+        seen = load_seen()
+        queue = load_queue()
+    except CorruptStateError as exc:
+        print(f"❌ Erro ao ler estado da fila/histórico: {exc}")
+        sys.exit(2)
 
-    total_new = 0
+    candidates: list[dict] = []
 
     for channel in config.get("channels", []):
         rss_url = channel.get("rss_url")
@@ -273,30 +285,47 @@ def main():
 
             vid = entry["video_id"]
 
-            if args.backfill > 0:
-                # No backfill, ignora seen
-                pass
-            elif vid in seen.get("videos", {}):
+            if args.backfill == 0 and vid in seen.get("videos", {}):
                 continue
 
-            if args.dry_run:
+            candidates.append(entry)
+
+    if args.dry_run:
+        dry_new = 0
+        sim_queue = [dict(q) for q in queue]
+        sim_seen = {"videos": {}} if args.backfill > 0 else seen
+        for entry in candidates:
+            if enqueue_video(sim_queue, sim_seen, entry, source="monitor"):
                 print(f"   🆕 [DRY-RUN] {entry['title'][:70]}")
                 print(f"      URL: {entry['url']}")
-                total_new += 1
-                continue
+                dry_new += 1
+        if dry_new == 0:
+            print("   Nenhum vídeo novo encontrado.")
+        else:
+            print(f"\n📋 [DRY-RUN] {dry_new} vídeo(s) seriam enfileirados")
+        return
 
-            added = enqueue_video(queue, seen if args.backfill == 0 else {"videos": {}}, entry, source="monitor")
-            if added:
-                print(f"   ✅ Enfileirado: {entry['title'][:70]}")
-                total_new += 1
+    try:
+        added_items = enqueue_videos_locked(
+            QUEUE_PATH,
+            SEEN_PATH,
+            candidates,
+            source="monitor",
+            ignore_seen=(args.backfill > 0),
+            check_dedup_fn=_check_dedup,
+        )
+    except CorruptStateError as exc:
+        print(f"❌ Erro ao gravar fila: {exc}")
+        sys.exit(2)
 
-    if not args.dry_run and total_new > 0:
-        save_queue(queue)
+    for item in added_items:
+        print(f"   ✅ Enfileirado: {item['title'][:70]}")
+
+    total_new = len(added_items)
+    if total_new > 0:
         print(f"\n📋 {total_new} vídeo(s) adicionado(s) à fila ({QUEUE_PATH})")
-    elif total_new == 0:
-        print("   Nenhum vídeo novo encontrado.")
     else:
-        print(f"\n📋 [DRY-RUN] {total_new} vídeo(s) seriam enfileirados")
+        print("   Nenhum vídeo novo encontrado.")
 
 
 if __name__ == "__main__":

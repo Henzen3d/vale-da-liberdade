@@ -247,11 +247,13 @@ def clean_youtube_description(
 # ---------------------------------------------------------------------------
 def load_daily_episode_context(date: str) -> dict[str, Any]:
     """Recupera título, manchetes e resumo dos quadros do episódio diário."""
-    # 1. Título
+    # 1. Título editorial (episodes/{date}-title.txt)
     title = ""
     title_file = EPISODES_DIR / f"{date}-title.txt"
     if title_file.exists():
-        title = title_file.read_text(encoding="utf-8").strip()
+        cand = title_file.read_text(encoding="utf-8").strip().lstrip("•-–— ").strip()
+        if cand and "manchetes" not in cand.lower():
+            title = cand
 
     # 2. Manchetes e Roteiro JSON
     manchetes: list[str] = []
@@ -305,12 +307,14 @@ def load_daily_episode_context(date: str) -> dict[str, Any]:
                 if m:
                     manchetes.append(m.group(1).strip())
 
+    has_editorial_title = bool(title)
     if not title:
         title = f"Webjornal Vale da Liberdade — {date}"
 
     return {
         "date": date,
         "title": title,
+        "has_editorial_title": has_editorial_title,
         "manchetes": manchetes,
         "quadros": quadros_resumo,
         "is_bm": False,
@@ -667,14 +671,61 @@ def deterministic_description(context: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Geradores Principais
 # ---------------------------------------------------------------------------
+def _should_regenerate_daily_description(
+    date: str,
+    out_path: Path,
+    meta_path: Path,
+    title_file: Path,
+    context: dict[str, Any],
+) -> tuple[bool, str]:
+    """Define quando o cache da descrição deve ser regenerado por mudança/chegada do título."""
+    has_editorial = bool(context.get("has_editorial_title"))
+    current_title = context.get("title", "")
+
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                if meta.get("provisional") and has_editorial:
+                    return True, "título editorial final disponível após descrição provisória"
+                if has_editorial and meta.get("title_used") != current_title:
+                    return True, "título editorial foi alterado"
+                return False, "cache válido para o título atual"
+        except Exception:
+            pass
+
+    if has_editorial and title_file.exists():
+        try:
+            if title_file.stat().st_mtime > out_path.stat().st_mtime:
+                return True, "arquivo de título mais recente que a descrição em cache"
+        except OSError:
+            pass
+        try:
+            cached_txt = out_path.read_text(encoding="utf-8")
+            if f"Webjornal Vale da Liberdade — {date}" in cached_txt:
+                return True, "descrição em cache ainda contém título provisório"
+        except OSError:
+            pass
+
+    return False, "cache existente reaproveitado"
+
+
 def generate_daily_description(date: str, force: bool = False, dry_run: bool = False) -> tuple[str, Path]:
     """Gera e grava episodes/{date}-description.txt."""
     out_path = EPISODES_DIR / f"{date}-description.txt"
-    if out_path.exists() and not force and not dry_run:
-        print(f"ℹ️  Descrição já existe: {out_path}")
-        return out_path.read_text(encoding="utf-8").strip(), out_path
-
+    meta_path = EPISODES_DIR / f"{date}-description.meta.json"
+    title_file = EPISODES_DIR / f"{date}-title.txt"
     context = load_daily_episode_context(date)
+
+    if out_path.exists() and not force and not dry_run:
+        should_regen, reason = _should_regenerate_daily_description(
+            date, out_path, meta_path, title_file, context
+        )
+        if not should_regen:
+            print(f"ℹ️  Descrição já existe ({reason}): {out_path}")
+            return out_path.read_text(encoding="utf-8").strip(), out_path
+        print(f"🔄 Regenerando descrição em cache ({reason})...")
+
     print(f"🎯 Otimizando descrição para {date}")
     print(f"   Título de referência: {context['title']}")
 
@@ -701,7 +752,17 @@ def generate_daily_description(date: str, force: bool = False, dry_run: bool = F
     )
 
     if not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(final_desc + "\n", encoding="utf-8")
+        meta_payload = {
+            "date": date,
+            "title_used": context["title"],
+            "provisional": not bool(context.get("has_editorial_title")),
+        }
+        meta_path.write_text(
+            json.dumps(meta_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         print(f"✅ Descrição gravada em: {out_path} ({len(final_desc)} caracteres)")
 
     return final_desc, out_path

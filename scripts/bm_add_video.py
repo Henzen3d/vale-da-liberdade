@@ -18,13 +18,24 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bm_queue_store import (
+    CorruptStateError,
+    enqueue_videos_locked,
+    load_queue as _store_load_queue,
+    load_seen as _store_load_seen,
+    save_queue as _store_save_queue,
+)
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
 PIPELINE_DIR = PROJECT_ROOT / "pipelines" / "brasil_e_mundo"
 QUEUE_PATH = PIPELINE_DIR / "queue.json"
 SEEN_PATH = PIPELINE_DIR / "seen_videos.json"
@@ -45,23 +56,30 @@ def extract_video_id(url: str) -> str | None:
 
 
 def load_queue() -> list[dict]:
-    if QUEUE_PATH.exists():
-        data = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
-        return data.get("queue", [])
-    return []
+    return _store_load_queue(QUEUE_PATH)
 
 
 def save_queue(queue: list[dict]) -> None:
-    QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    QUEUE_PATH.write_text(
-        json.dumps({"queue": queue}, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _store_save_queue(QUEUE_PATH, queue)
 
 
 def load_seen() -> dict:
-    if SEEN_PATH.exists():
-        return json.loads(SEEN_PATH.read_text(encoding="utf-8"))
-    return {"videos": {}}
+    return _store_load_seen(SEEN_PATH)
+
+
+def _check_title_dup(title: str, seen: dict, queue: list[dict], video_id: str) -> tuple[bool, str]:
+    if not title:
+        return False, ""
+    try:
+        from bm_dedup import check_video_duplicate
+        return check_video_duplicate(
+            title,
+            seen_videos=seen,
+            queue=queue,
+            current_video_id=video_id,
+        )
+    except Exception:
+        return False, ""
 
 
 def main():
@@ -84,50 +102,50 @@ def main():
 
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
 
-    # Verificar se já está na fila ou já foi processado
-    queue = load_queue()
-    seen = load_seen()
-
-    if not args.force:
-        if video_id in seen.get("videos", {}):
-            print(f"⚠️  Vídeo {video_id} já foi processado. Use --force para reprocessar.")
-            sys.exit(0)
-        if any(item["video_id"] == video_id for item in queue):
-            print(f"⚠️  Vídeo {video_id} já está na fila.")
-            sys.exit(0)
-        if args.title:
-            from bm_dedup import check_video_duplicate
-            is_dup, reason = check_video_duplicate(
-                args.title,
-                seen_videos=seen,
-                queue=queue,
-                current_video_id=video_id,
-            )
-            if is_dup:
-                print(f"⚠️  Vídeo com título duplicado ({reason}). Use --force para reprocessar.")
+    try:
+        if not args.force:
+            seen = load_seen()
+            queue = load_queue()
+            if video_id in seen.get("videos", {}):
+                print(f"⚠️  Vídeo {video_id} já foi processado. Use --force para reprocessar.")
                 sys.exit(0)
+            if any(item["video_id"] == video_id for item in queue):
+                print(f"⚠️  Vídeo {video_id} já está na fila.")
+                sys.exit(0)
+            if args.title:
+                is_dup, reason = _check_title_dup(args.title, seen, queue, video_id)
+                if is_dup:
+                    print(f"⚠️  Vídeo com título duplicado ({reason}). Use --force para reprocessar.")
+                    sys.exit(0)
 
-    # Remover entrada anterior se --force
-    if args.force:
-        queue = [item for item in queue if item["video_id"] != video_id]
+        added = enqueue_videos_locked(
+            QUEUE_PATH,
+            SEEN_PATH,
+            [
+                {
+                    "video_id": video_id,
+                    "url": canonical_url,
+                    "title": args.title or f"(manual) {video_id}",
+                    "channel": "(manual)",
+                    "published": "",
+                }
+            ],
+            source="manual",
+            ignore_seen=args.force,
+            force=args.force,
+            check_dedup_fn=_check_title_dup if args.title else None,
+        )
+        if not added:
+            print(f"⚠️  Vídeo {video_id} já está na fila ou foi processado.")
+            sys.exit(0)
+        queue_now = load_queue()
+    except CorruptStateError as exc:
+        print(f"❌ Erro ao acessar estado da fila: {exc}")
+        sys.exit(2)
 
-    queue.append(
-        {
-            "video_id": video_id,
-            "url": canonical_url,
-            "title": args.title or f"(manual) {video_id}",
-            "channel": "(manual)",
-            "published": "",
-            "source": "manual",
-            "enqueued_at": datetime.now(timezone.utc).isoformat(),
-            "status": "pending",
-        }
-    )
-
-    save_queue(queue)
     print(f"✅ Vídeo {video_id} adicionado à fila")
     print(f"   URL: {canonical_url}")
-    print(f"   Fila: {QUEUE_PATH} ({len(queue)} item(s))")
+    print(f"   Fila: {QUEUE_PATH} ({len(queue_now)} item(s))")
     print(f"\n   Para processar: python scripts/bm_pipeline.py process-queue")
 
 

@@ -28,6 +28,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
@@ -472,6 +474,25 @@ def bump_sw_cache_version() -> None:
         print(f"  SW cache → vld-v1-{stamp}")
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _ep_payload(ep: dict) -> dict:
     """Payload enxuto para arquivos de página — remove campos *_abs (não usados pela UI)."""
     return {k: v for k, v in ep.items() if k not in ("audio_url_abs", "script_url_abs")}
@@ -506,7 +527,8 @@ def write_paginated_catalog(ordered: list[dict], catalog: dict) -> None:
         for page_num in range(1, total_pages + 1):
             start = (page_num - 1) * PAGE_SIZE
             chunk = eps[start : start + PAGE_SIZE]
-            (PUBLIC_DATA / f"episodes-{cat}-page-{page_num}.json").write_text(
+            _atomic_write_text(
+                PUBLIC_DATA / f"episodes-{cat}-page-{page_num}.json",
                 json.dumps(
                     {
                         "generated_at": catalog.get("generated_at"),
@@ -519,7 +541,6 @@ def write_paginated_catalog(ordered: list[dict], catalog: dict) -> None:
                     ensure_ascii=False,
                     indent=2,
                 ),
-                encoding="utf-8",
             )
 
     # Limpar páginas órfãs de catálogos anteriores (ex.: catálogo encolheu)
@@ -531,8 +552,9 @@ def write_paginated_catalog(ordered: list[dict], catalog: dict) -> None:
             except OSError:
                 pass
 
-    (PUBLIC_DATA / "episodes-index.json").write_text(
-        json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        PUBLIC_DATA / "episodes-index.json",
+        json.dumps(index, ensure_ascii=False, indent=2),
     )
     todos = index["categories"]["todos"]
     print(
@@ -636,7 +658,7 @@ def write_rss(episodes: list[dict]) -> Path:
   </channel>
 </rss>
 """
-    FEED_PATH.write_text(xml, encoding="utf-8")
+    _atomic_write_text(FEED_PATH, xml)
     print(f"  📻 RSS: {FEED_PATH} ({len(audio_eps)} itens)")
     print(f"     URL: {abs_url('/feed.xml')}")
     return FEED_PATH
@@ -673,7 +695,43 @@ def write_feed_json(episodes: list[dict]) -> None:
         "authors": [{"name": PODCAST_AUTHOR}],
         "items": items,
     }
-    FEED_JSON_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(FEED_JSON_PATH, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _extract_bm_pubdates(bm_feed_src: Path) -> dict[str, str]:
+    """Extrai mapa video_id -> pubDate de output/brasil_e_mundo/feed.xml."""
+    pubdates: dict[str, str] = {}
+    if not bm_feed_src.exists():
+        return pubdates
+    raw = bm_feed_src.read_text(encoding="utf-8")
+    try:
+        root = ET.fromstring(raw)
+        for item in root.findall("./channel/item"):
+            pub = (item.findtext("pubDate") or "").strip()
+            if not pub:
+                continue
+            guid = (item.findtext("guid") or "").strip()
+            if guid.startswith("brasil-e-mundo-"):
+                pubdates[guid.removeprefix("brasil-e-mundo-")] = pub
+                continue
+            link = (item.findtext("link") or "").strip()
+            m = re.search(r"especial-([A-Za-z0-9_-]{6,})\.mp3", link) or re.search(
+                r"/([A-Za-z0-9_-]{6,})_\d{4}-\d{2}-\d{2}\.mp3", link
+            )
+            if m:
+                pubdates[m.group(1)] = pub
+        return pubdates
+    except ET.ParseError:
+        pass
+
+    for block in re.findall(r"<item>(.*?)</item>", raw, re.S):
+        pub_m = re.search(r"<pubDate>([^<]+)</pubDate>", block)
+        if not pub_m:
+            continue
+        guid_m = re.search(r"<guid[^>]*>brasil-e-mundo-([^<]+)</guid>", block)
+        if guid_m:
+            pubdates[guid_m.group(1).strip()] = pub_m.group(1).strip()
+    return pubdates
 
 
 def discover_especial_episodes() -> list[dict]:
@@ -681,14 +739,13 @@ def discover_especial_episodes() -> list[dict]:
     bm_episodes_dir = ROOT / "output" / "brasil_e_mundo" / "episodes"
     bm_audio_dir = ROOT / "output" / "brasil_e_mundo" / "audio"
     bm_feed_src = ROOT / "output" / "brasil_e_mundo" / "feed.xml"
-    
-    # Copiar o feed próprio se existir
+
+    # Copiar o feed próprio de forma atômica se existir
     if bm_feed_src.exists():
-        try:
-            shutil.copy2(bm_feed_src, PUBLIC / "feed-brasil-e-mundo.xml")
-            print("  🎯 RSS Brasil e Mundo publicado")
-        except Exception as e:
-            print(f"  ⚠️ Falha ao copiar feed especial: {e}")
+        _atomic_write_text(PUBLIC / "feed-brasil-e-mundo.xml", bm_feed_src.read_text(encoding="utf-8"))
+        print("  🎯 RSS Brasil e Mundo publicado")
+
+    bm_pubdates = _extract_bm_pubdates(bm_feed_src)
 
     if not bm_episodes_dir.exists():
         return eps
@@ -790,19 +847,16 @@ def discover_especial_episodes() -> list[dict]:
             script_url = f"./episodes/especial-{video_id}.md"
 
         # Extrair pubDate do feed XML se existir, senão usar timestamp do arquivo
-        pub_date = None
-        if bm_feed_src.exists():
+        pub_date = bm_pubdates.get(video_id)
+        if not pub_date and bm_feed_src.exists():
             try:
-                with open(bm_feed_src, 'r') as f:
-                    feed_content = f.read()
+                feed_content = bm_feed_src.read_text(encoding="utf-8")
                 # Procurar o pubDate correspondente a este video_id usando o link do arquivo
-                pattern = rf'<link>.*?{video_id}.*?</link>.*?<pubDate>([^<]+)</pubDate>'
+                pattern = rf'<link>[^<]*{re.escape(video_id)}[^<]*</link>.*?<pubDate>([^<]+)</pubDate>'
                 match = re.search(pattern, feed_content, re.DOTALL)
                 if match:
                     pub_date = match.group(1)
                     print(f"  ℹ️  pubDate extraído: {pub_date[:25]}")
-                else:
-                    print(f"  ⚠️  pubDate não encontrado para {video_id}")
             except Exception as e:
                 print(f"  ⚠️  Erro ao extrair pubDate: {e}")
 
@@ -1032,6 +1086,8 @@ def publish(limit: int = 200, only_date: str | None = None) -> dict:
             existing_by_id[ep["id"]] = ep
             flag = "🎧" if ep.get("audio_url") else "📝"
             print(f"  {flag} {d} · {ep.get('title')}")
+        elif only_date and d == only_date:
+            raise RuntimeError(f"Episódio obrigatório para {only_date} não possui áudio nem roteiro.")
 
     # Sempre incluir especiais (independente de --date)
     especial_eps = discover_especial_episodes()
@@ -1085,7 +1141,7 @@ def publish(limit: int = 200, only_date: str | None = None) -> dict:
         "episodes": ordered,
     }
 
-    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(catalog_path, json.dumps(catalog, ensure_ascii=False, indent=2))
     write_rss(ordered)
     write_feed_json(ordered)
     write_paginated_catalog(ordered, catalog)

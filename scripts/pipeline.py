@@ -32,8 +32,9 @@ import json
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -176,6 +177,7 @@ EPISODES_DIR = PROJECT_ROOT / "episodes"
 AUDIO_DIR = PROJECT_ROOT / "audio"
 ARCHIVE_DIR = PROJECT_ROOT / "archive"
 SOURCES_DIR = PROJECT_ROOT / "sources"
+PUBLIC_DIR = PROJECT_ROOT / "public"
 
 # Fontes de notícias para o template raw
 NEWS_SOURCES = [
@@ -862,18 +864,33 @@ def cmd_update_archive(date: str):
     print(f"  ✅ Índice atualizado: {index_path}")
 
 
-def _run_subprocess_step(script: Path, extra_args: list[str], *, tail: int = 1200, label: str | None = None) -> int:
+def _run_subprocess_step(
+    script: Path,
+    extra_args: list[str],
+    *,
+    tail: int = 1200,
+    label: str | None = None,
+    timeout: int | None = None,
+) -> int:
     name = label or script.name
     if not script.exists():
         print(f"  ({script.name} não encontrado, pulando)")
         return 0
-    r = subprocess.run(
-        [sys.executable, str(script), *extra_args],
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-        cwd=str(PROJECT_ROOT),
-    )
+    try:
+        r = subprocess.run(
+            [sys.executable, str(script), *extra_args],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            cwd=str(PROJECT_ROOT),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"⚠️  {name} excedeu timeout ({timeout}s) — seguindo com fallback")
+        return 124
+    except Exception as exc:
+        print(f"⚠️  {name} falhou ao iniciar ({exc}) — seguindo com fallback")
+        return 1
     if r.stdout:
         print(r.stdout[-tail:])
     if r.returncode != 0:
@@ -891,7 +908,7 @@ def cmd_full(
 ):
     """Pipeline completo de ponta a ponta:
 
-    init (coleta) → roteiro JSON (LLM) → process (MD+TTS) → validate → audio → archive
+    init (coleta) → roteiro JSON (LLM) → process (MD+TTS) → validate → audio → archive → publish
     """
     print(f"🚀 Pipeline completo para {date}")
     print("=" * 50)
@@ -914,30 +931,22 @@ def cmd_full(
     # Sempre validar estrutura do JSON (política C). MD "rico" não autoriza skip.
     ensure_roteiro_json(date, force=force_roteiro)
 
-    # 2.5 + 2.6. Título ∥ descrição (Gemini flock no cliente; não bloqueia o full)
-    print("\n🎯📝 Etapa 2.5–2.6/8 — Título e descrição em paralelo")
-
-    def _title_step():
-        print("[title] início")
-        _run_subprocess_step(
-            SCRIPT_DIR / "title_optimizer.py",
-            ["--date", date],
-            label="title_optimizer",
-        )
-
-    def _desc_step():
-        print("[desc] início")
-        _run_subprocess_step(
-            SCRIPT_DIR / "description_optimizer.py",
-            ["--date", date],
-            label="description_optimizer",
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        ft = pool.submit(_title_step)
-        fd = pool.submit(_desc_step)
-        ft.result()
-        fd.result()
+    # 2.5 + 2.6. Título ANTES da descrição (description_optimizer lê {date}-title.txt)
+    print("\n🎯📝 Etapa 2.5–2.6/8 — Título antes da descrição")
+    print("[title] início")
+    _run_subprocess_step(
+        SCRIPT_DIR / "title_optimizer.py",
+        ["--date", date],
+        label="title_optimizer",
+        timeout=180,
+    )
+    print("[desc] início")
+    _run_subprocess_step(
+        SCRIPT_DIR / "description_optimizer.py",
+        ["--date", date],
+        label="description_optimizer",
+        timeout=180,
+    )
 
     # 3. Processar (render MD se template + TTS + metadados)
     print("\n📝 Etapa 3/7 — Processamento do roteiro (MD + TTS)")
@@ -1000,21 +1009,51 @@ def cmd_full(
 
     # 7. Publicar site estático
     print("\n🌐 Etapa 7/8 — Publicar site (public/)")
-    cmd_publish_site(date)
+    cmd_publish_site(date, require_audio=not skip_audio)
 
     print("\n" + "=" * 50)
     print(f"✅ Pipeline completo finalizado para {date}")
 
 
-def cmd_publish_site(date: str | None = None):
-    """Upload áudio para Cloudflare R2 (espelho local) + rebuild PWA + catálogo/RSS.
+def _fail_publish(date: str | None, stage: str, message: str, exit_code: int = 5) -> None:
+    target = date or "catálogo"
+    print(f"❌ FALHA (etapa: {stage}) na publicação de {target}: {message}")
+    if date:
+        print(f"ℹ️  Para repetir a publicação desta data: python scripts/pipeline.py publish --date {date}")
+    sys.exit(exit_code)
 
-    Fluxo:
-      1. Upload R2 (espelho do áudio)
-      2. Reconstrução da PWA (build_site.py) — gera estrutura HTML + episodes.json
-      3. Atualização de feed RSS/JSON (publish_site.py)
+
+def _read_r2_sidecar(date: str) -> dict | None:
+    sidecar = EPISODES_DIR / f"{date}-r2.json"
+    if not sidecar.is_file():
+        return None
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _is_local_audio_url(audio_url: str, date: str) -> bool:
+    u = (audio_url or "").strip()
+    if not u:
+        return False
+    if u.startswith(("./audio/", "/audio/", "audio/")):
+        return True
+    site_base = (os.environ.get("SITE_URL") or "https://news.mob.tec.br").strip().rstrip("/")
+    return u.startswith(f"{site_base}/audio/")
+
+
+def cmd_publish_site(date: str | None = None, require_audio: bool = True) -> dict:
+    """Upload áudio para Cloudflare R2 (ou espelho local) + rebuild PWA + catálogo/RSS.
+
+    Propaga falhas de script ausente, saída não-zero, timeout ou saída ausente/desatualizada.
     """
     py = sys.executable
+    r2_confirmed = False
+    local_mirror_ok = False
+    mp3_path: Path | None = None
+    public_audio_file = (PUBLIC_DIR / "audio" / f"{date}.mp3") if date else None
 
     # 1. Upload R2 + espelho public/audio/{date}.mp3
     if date:
@@ -1025,7 +1064,9 @@ def cmd_publish_site(date: str | None = None):
             AUDIO_DIR / f"{date}-completo.mp3",
         ]
         mp3_path = next((p for p in candidates if p.exists() and p.stat().st_size > 1000), None)
-        if r2_script.exists() and mp3_path is not None:
+        if mp3_path is not None:
+            if not r2_script.exists():
+                _fail_publish(date, "upload_r2", f"script não encontrado: {r2_script}")
             print(f"\n☁️  Enviando áudio para Cloudflare R2 ({mp3_path.name})...")
             try:
                 r = subprocess.run(
@@ -1033,40 +1074,79 @@ def cmd_publish_site(date: str | None = None):
                     cwd=str(PROJECT_ROOT),
                     text=True,
                 )
-                if r.returncode != 0:
-                    print(f"⚠️  upload_r2 exit {r.returncode} — public/ ainda pode servir local")
             except Exception as e:
-                print(f"⚠️  Falha no upload R2 (fallback local): {e}")
+                _fail_publish(date, "upload_r2", f"erro ao executar upload_r2.py: {e}")
+            sidecar = _read_r2_sidecar(date)
+            if r.returncode == 0 and (sidecar is None or sidecar.get("r2_uploaded", True)):
+                r2_confirmed = True
+                print(f"  ☁️  Upload R2 confirmado para {date}")
+            elif public_audio_file is not None and public_audio_file.is_file() and public_audio_file.stat().st_size > 1000:
+                local_mirror_ok = True
+                print(
+                    f"  📁 Espelho local disponível para {date} ({public_audio_file}) — "
+                    f"upload R2 NÃO confirmado (exit {r.returncode})"
+                )
+            else:
+                _fail_publish(
+                    date,
+                    "upload_r2",
+                    f"upload_r2 exit {r.returncode} e espelho local ausente em {public_audio_file}",
+                )
+        elif public_audio_file is not None and public_audio_file.is_file() and public_audio_file.stat().st_size > 1000:
+            sidecar = _read_r2_sidecar(date)
+            if sidecar and sidecar.get("r2_uploaded") is True:
+                r2_confirmed = True
+                print(f"  ☁️  Upload R2 já confirmado via sidecar e espelho local presente para {date}")
+            else:
+                local_mirror_ok = True
+                print(f"  📁 Espelho local presente para {date} (sem MP3 bruto em audio/; R2 não confirmado)")
         else:
-            print(f"ℹ️  Sem MP3 para {date} — pulando R2")
+            sidecar = _read_r2_sidecar(date)
+            if sidecar and sidecar.get("r2_uploaded") is True and sidecar.get("catalog_url"):
+                r2_confirmed = True
+                print(f"  ☁️  Upload R2 confirmado via sidecar para {date}")
+            elif require_audio:
+                _fail_publish(
+                    date,
+                    "upload_r2",
+                    f"áudio obrigatório ausente em {AUDIO_DIR} e sem espelho local em {public_audio_file}",
+                )
+            else:
+                print(f"  ℹ️  Sem MP3 para {date} (--skip-audio)")
 
     # 2. Reconstrução do Portal Web PWA (build_site.py)
     build_script = SCRIPT_DIR / "build_site.py"
-    if build_script.exists():
-        print("\n🌐 Reconstruindo Portal Web PWA (build_site.py)...")
-        try:
-            r = subprocess.run(
-                [py, str(build_script)],
-                cwd=str(PROJECT_ROOT),
-                text=True,
-                capture_output=True,
-            )
-            if r.stdout:
-                print(r.stdout[-1500:])
-            if r.returncode != 0:
-                print(f"⚠️  build_site falhou (exit {r.returncode})")
-                if r.stderr:
-                    print(r.stderr[-800:])
-        except Exception as e:
-            print(f"⚠️  Falha ao executar build_site.py: {e}")
-    else:
-        print("⚠️  scripts/build_site.py não encontrado")
+    if not build_script.exists():
+        _fail_publish(date, "build_site", f"script não encontrado: {build_script}")
 
-    # 3. Catálogo + feed
+    build_timeout = int(os.environ.get("BUILD_SITE_TIMEOUT_S", "600"))
+    print("\n🌐 Reconstruindo Portal Web PWA (build_site.py)...")
+    try:
+        r = subprocess.run(
+            [py, str(build_script)],
+            cwd=str(PROJECT_ROOT),
+            text=True,
+            capture_output=True,
+            timeout=build_timeout,
+        )
+        if r.stdout:
+            print(r.stdout[-1500:])
+        if r.returncode != 0:
+            if r.stderr:
+                print(r.stderr[-800:])
+            _fail_publish(date, "build_site", f"build_site.py retornou exit {r.returncode}")
+    except subprocess.TimeoutExpired:
+        _fail_publish(date, "build_site", f"build_site.py excedeu timeout de {build_timeout}s")
+    except Exception as e:
+        _fail_publish(date, "build_site", f"falha ao executar build_site.py: {e}")
+
+    # 3. Catálogo + feed (publish_site.py)
     pub = SCRIPT_DIR / "publish_site.py"
     if not pub.exists():
-        print("⚠️  scripts/publish_site.py não encontrado")
-        return
+        _fail_publish(date, "publish_site", f"script não encontrado: {pub}")
+
+    pub_timeout = int(os.environ.get("PUBLISH_SITE_TIMEOUT_S", "600"))
+    publish_started_at = datetime.now().replace(microsecond=0) - timedelta(seconds=2)
     cmd = [py, str(pub)]
     if date:
         cmd += ["--date", date]
@@ -1078,18 +1158,122 @@ def cmd_publish_site(date: str | None = None):
             cwd=str(PROJECT_ROOT),
             text=True,
             capture_output=True,
-            timeout=600,
+            timeout=pub_timeout,
         )
         if r.stdout:
             print(r.stdout[-2000:])
         if r.returncode != 0:
-            print(f"⚠️  publish_site falhou (exit {r.returncode})")
             if r.stderr:
                 print(r.stderr[-1000:])
-        else:
-            print("  ✅ Site atualizado em public/ (UX PWA preservada)")
+            _fail_publish(date, "publish_site", f"publish_site.py retornou exit {r.returncode}")
     except subprocess.TimeoutExpired:
-        print("⚠️  publish_site excedeu o timeout de 600s — abortado para o cron fechar o log")
+        _fail_publish(date, "publish_site", f"publish_site.py excedeu timeout de {pub_timeout}s")
+    except Exception as e:
+        _fail_publish(date, "publish_site", f"falha ao executar publish_site.py: {e}")
+
+    # 4. Verificação das saídas obrigatórias geradas para o catálogo/RSS/áudio
+    catalog_path = PUBLIC_DIR / "data" / "episodes.json"
+    if not catalog_path.is_file():
+        _fail_publish(date, "verify_catalog", f"catálogo ausente: {catalog_path}")
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _fail_publish(date, "verify_catalog", f"catálogo JSON ilegível ({catalog_path}): {exc}")
+
+    gen_raw = catalog.get("generated_at")
+    if not gen_raw:
+        _fail_publish(date, "verify_catalog", f"catálogo sem 'generated_at': {catalog_path}")
+    try:
+        gen_dt = datetime.fromisoformat(str(gen_raw))
+        if gen_dt.tzinfo is not None:
+            gen_dt = gen_dt.replace(tzinfo=None)
+        if gen_dt < publish_started_at:
+            _fail_publish(
+                date,
+                "verify_catalog",
+                f"catálogo desatualizado (generated_at={gen_raw} < início={publish_started_at.isoformat()})",
+            )
+    except ValueError as exc:
+        _fail_publish(date, "verify_catalog", f"generated_at inválido em {catalog_path}: {exc}")
+
+    feed_xml_path = PUBLIC_DIR / "feed.xml"
+    if not feed_xml_path.is_file():
+        _fail_publish(date, "verify_feed", f"feed.xml ausente: {feed_xml_path}")
+    try:
+        feed_root = ET.fromstring(feed_xml_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _fail_publish(date, "verify_feed", f"feed.xml inválido ({feed_xml_path}): {exc}")
+
+    feed_json_path = PUBLIC_DIR / "feed.json"
+    if not feed_json_path.is_file():
+        _fail_publish(date, "verify_feed", f"feed.json ausente: {feed_json_path}")
+    try:
+        feed_json = json.loads(feed_json_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _fail_publish(date, "verify_feed", f"feed.json inválido ({feed_json_path}): {exc}")
+
+    effective_mode = "no_audio"
+    if date:
+        eps = catalog.get("episodes") or []
+        ep = next((e for e in eps if e.get("id") == date or e.get("date") == date), None)
+        if ep is None:
+            _fail_publish(date, "verify_catalog", f"episódio {date} ausente em {catalog_path}")
+
+        audio_url = (ep.get("audio_url") or "").strip()
+        if require_audio and not audio_url:
+            _fail_publish(date, "verify_audio", f"episódio {date} sem audio_url em {catalog_path}")
+
+        if audio_url:
+            if _is_local_audio_url(audio_url, date):
+                expected_local = PUBLIC_DIR / "audio" / f"{date}.mp3"
+                if not expected_local.is_file() or expected_local.stat().st_size <= 1000:
+                    _fail_publish(
+                        date,
+                        "verify_audio",
+                        f"catálogo aponta para URL local '{audio_url}', mas arquivo está ausente/inválido em {expected_local}",
+                    )
+                effective_mode = "local_mirror"
+            else:
+                sidecar = _read_r2_sidecar(date)
+                if not sidecar or sidecar.get("r2_uploaded") is not True:
+                    _fail_publish(
+                        date,
+                        "verify_audio",
+                        f"catálogo aponta para '{audio_url}', mas sidecar R2 não confirma upload",
+                    )
+                effective_mode = "r2_confirmed"
+
+            # Validar item correspondente no feed.xml e feed.json
+            feed_items = feed_root.findall("./channel/item")
+            matched_xml = None
+            for item_el in feed_items:
+                if (item_el.findtext("guid") or "").strip() == f"vld-{date}":
+                    matched_xml = item_el
+                    break
+            if matched_xml is None:
+                _fail_publish(date, "verify_feed", f"guid vld-{date} ausente em {feed_xml_path}")
+            enc = matched_xml.find("enclosure")
+            if enc is None or not enc.get("url") or int(enc.get("length") or 0) <= 0:
+                _fail_publish(date, "verify_feed", f"enclosure inválido para vld-{date} em {feed_xml_path}")
+
+            json_items = feed_json.get("items") or []
+            if not any(it.get("id") == f"vld-{date}" for it in json_items):
+                _fail_publish(date, "verify_feed", f"item vld-{date} ausente em {feed_json_path}")
+
+    if effective_mode == "r2_confirmed":
+        print(f"  ✅ Publicação concluída com upload R2 confirmado ({date or 'catálogo'})")
+    elif effective_mode == "local_mirror":
+        print(f"  ✅ Publicação concluída com espelho local válido ({date or 'catálogo'}; upload R2 pendente/ausente)")
+    else:
+        print(f"  ✅ Site atualizado em public/ (UX PWA preservada)")
+
+    return {
+        "ok": True,
+        "date": date,
+        "upload_mode": effective_mode,
+        "r2_confirmed": r2_confirmed,
+        "local_mirror_ok": local_mirror_ok,
+    }
 
 
 if __name__ == "__main__":
@@ -1101,7 +1285,7 @@ if __name__ == "__main__":
     parser.add_argument("--date", help="Data no formato YYYY-MM-DD")
     parser.add_argument("--hours", type=int, default=48, help="Janela de horas para coleta")
     parser.add_argument("--no-collect", action="store_true", help="Desabilita coleta automática no init/full")
-    parser.add_argument("--skip-audio", action="store_true", help="No full: pula geração de áudio")
+    parser.add_argument("--skip-audio", action="store_true", help="No full/publish: pula exigência/geração de áudio")
     parser.add_argument(
         "--force-roteiro",
         action="store_true",
@@ -1147,4 +1331,4 @@ if __name__ == "__main__":
     elif args.command == "update-archive":
         cmd_update_archive(date)
     elif args.command == "publish":
-        cmd_publish_site(date if args.date else None)
+        cmd_publish_site(date if args.date else None, require_audio=not args.skip_audio)

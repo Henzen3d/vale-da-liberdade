@@ -143,9 +143,12 @@ def build_site():
     pub_script = PROJECT_ROOT / "scripts" / "publish_site.py"
     if pub_script.exists():
         import subprocess
-        subprocess.run([sys.executable, str(pub_script)], cwd=str(PROJECT_ROOT))
+        r = subprocess.run([sys.executable, str(pub_script)], cwd=str(PROJECT_ROOT))
+        if r.returncode != 0:
+            raise SystemExit(r.returncode)
     else:
         print("[BUILD SITE] ERRO: publish_site.py não foi encontrado!")
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

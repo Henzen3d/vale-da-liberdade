@@ -15,9 +15,12 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -104,28 +107,39 @@ def setup_r2_lifecycle_policy(s3_client, bucket_name: str, expiration_days: int 
         return False
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def mirror_to_public(date_str: str, file_path: Path) -> Path:
-    """Espelha o MP3 em public/audio/{date}.mp3 (hardlink se possível)."""
+    """Espelha o MP3 em public/audio/{date}.mp3 de forma atômica (hardlink se possível)."""
     PUBLIC_AUDIO.mkdir(parents=True, exist_ok=True)
     dest = PUBLIC_AUDIO / f"{date_str}.mp3"
-    if dest.resolve() == file_path.resolve():
-        return dest
-    # remove symlink/dir leftovers
-    if dest.is_symlink() or dest.exists():
-        try:
-            dest.unlink()
-        except IsADirectoryError:
-            pass
     try:
-        os.link(file_path, dest)
-    except OSError:
-        import shutil
-
-        shutil.copy2(file_path, dest)
-    try:
-        dest.chmod(0o644)
+        if dest.exists() and dest.resolve() == file_path.resolve():
+            return dest
     except OSError:
         pass
+    tmp_dest = PUBLIC_AUDIO / f".{date_str}.mp3.{os.getpid()}.tmp"
+    if tmp_dest.exists() or tmp_dest.is_symlink():
+        tmp_dest.unlink()
+    try:
+        try:
+            os.link(file_path, tmp_dest)
+        except OSError:
+            shutil.copy2(file_path, tmp_dest)
+        try:
+            tmp_dest.chmod(0o644)
+        except OSError:
+            pass
+        os.replace(tmp_dest, dest)
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
     print(f"[R2] Espelho local: {dest} ({dest.stat().st_size} bytes)")
     return dest
 
@@ -136,24 +150,40 @@ def public_url_for(date_str: str, r2_key: str) -> str:
     Caso contrário serve pelo nginx do site (./audio/{date}.mp3).
     """
     local = f"./audio/{date_str}.mp3"
-    if not R2_PUBLIC_DOMAIN:
+    domain = (R2_PUBLIC_DOMAIN or os.getenv("R2_PUBLIC_DOMAIN") or "").strip().rstrip("/")
+    s_url = (SITE_URL or os.getenv("SITE_URL") or "https://news.mob.tec.br").strip().rstrip("/")
+    if not domain:
         return local
     # news.mob.tec.br com arquivo local espelhado = URL absoluta do site
-    if R2_PUBLIC_DOMAIN.rstrip("/") == SITE_URL.rstrip("/"):
-        return f"{SITE_URL}/audio/{date_str}.mp3"
+    if domain == s_url:
+        return f"{s_url}/audio/{date_str}.mp3"
     # domínio custom do bucket (ex.: https://audio.mob.tec.br)
-    return f"{R2_PUBLIC_DOMAIN}/{r2_key}"
+    return f"{domain}/{r2_key}"
 
 
 def save_sidecar(date_str: str, payload: dict) -> None:
     META_DIR.mkdir(parents=True, exist_ok=True)
     path = META_DIR / f"{date_str}-r2.json"
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(META_DIR),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"[R2] Sidecar: {path}")
 
 
 def resolve_source_file(date_str: str, file_path: Path | None) -> Path | None:
-    if file_path and file_path.exists():
+    if file_path and file_path.exists() and file_path.stat().st_size > 0:
         return file_path
     candidates = [
         PROJECT_ROOT / "audio" / f"{date_str}.mp3",
@@ -167,22 +197,23 @@ def resolve_source_file(date_str: str, file_path: Path | None) -> Path | None:
     return None
 
 
-def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
+def upload_episode_audio_result(date_str: str, file_path: Path | None = None) -> dict:
     """
-    Upload + espelho local.
-    Retorna URL para o catálogo (preferência: site local estável).
+    Upload + espelho local com resultado detalhado.
     """
     src = resolve_source_file(date_str, Path(file_path) if file_path else None)
     if not src:
         print(f"[ERRO] Arquivo de áudio não encontrado para {date_str}")
-        return ""
+        return {"url": "", "r2_uploaded": False, "error": "audio_not_found"}
 
     # chave canônica no bucket = nome que o player e catálogo usam
     r2_key = f"audio/{date_str}.mp3"
-    size_mb = src.stat().st_size / (1024 * 1024)
+    size_bytes = src.stat().st_size
+    size_mb = size_bytes / (1024 * 1024)
+    src_sha256 = _file_sha256(src)
 
     # sempre espelha local (nginx)
-    mirror_to_public(date_str, src)
+    mirror_dest = mirror_to_public(date_str, src)
 
     s3 = get_r2_client()
     if not s3:
@@ -192,12 +223,23 @@ def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
             {
                 "date": date_str,
                 "local_url": url,
+                "r2_key": r2_key,
                 "r2_uploaded": False,
+                "bytes": size_bytes,
+                "source_sha256": src_sha256,
                 "source": str(src),
+                "error": "r2_client_unavailable",
             },
         )
-        print(f"[R2] Sem cliente — fallback local: {url}")
-        return url
+        print(f"[R2] Sem cliente — espelho local apenas: {url}")
+        return {
+            "url": url,
+            "r2_uploaded": False,
+            "local_mirror": str(mirror_dest),
+            "bytes": size_bytes,
+            "source_sha256": src_sha256,
+            "error": "r2_client_unavailable",
+        }
 
     print(f"[R2] Upload {src.name} ({size_mb:.2f} MB) → s3://{R2_BUCKET_NAME}/{r2_key}")
     setup_r2_lifecycle_policy(s3, R2_BUCKET_NAME, expiration_days=90)
@@ -206,6 +248,7 @@ def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
         "ContentType": "audio/mpeg",
         "CacheControl": "public, max-age=31536000",
     }
+    domain = (R2_PUBLIC_DOMAIN or os.getenv("R2_PUBLIC_DOMAIN") or "").strip().rstrip("/")
     try:
         s3.upload_file(str(src), R2_BUCKET_NAME, r2_key, ExtraArgs=extra)
         url = public_url_for(date_str, r2_key)
@@ -216,10 +259,11 @@ def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
                 "date": date_str,
                 "local_url": f"./audio/{date_str}.mp3",
                 "r2_key": r2_key,
-                "r2_url": f"{R2_PUBLIC_DOMAIN}/{r2_key}" if R2_PUBLIC_DOMAIN else None,
+                "r2_url": f"{domain}/{r2_key}" if domain else None,
                 "catalog_url": url,
                 "r2_uploaded": True,
-                "bytes": src.stat().st_size,
+                "bytes": size_bytes,
+                "source_sha256": src_sha256,
                 "source": str(src),
             },
         )
@@ -229,7 +273,14 @@ def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
             after_r2(date_str)
         except Exception as exc:  # noqa: BLE001
             print(f"[AVISO] offload HD após R2 falhou: {exc}")
-        return url
+        return {
+            "url": url,
+            "r2_uploaded": True,
+            "local_mirror": str(mirror_dest),
+            "bytes": size_bytes,
+            "source_sha256": src_sha256,
+            "error": None,
+        }
     except Exception as e:
         print(f"[ERRO R2] Falha no upload: {e}")
         url = f"./audio/{date_str}.mp3"
@@ -238,12 +289,30 @@ def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
             {
                 "date": date_str,
                 "local_url": url,
+                "r2_key": r2_key,
                 "r2_uploaded": False,
+                "bytes": size_bytes,
+                "source_sha256": src_sha256,
                 "error": str(e),
                 "source": str(src),
             },
         )
-        return url
+        return {
+            "url": url,
+            "r2_uploaded": False,
+            "local_mirror": str(mirror_dest),
+            "bytes": size_bytes,
+            "source_sha256": src_sha256,
+            "error": str(e),
+        }
+
+
+def upload_episode_audio(date_str: str, file_path: Path | None = None) -> str:
+    """
+    Upload + espelho local.
+    Retorna URL para o catálogo (preferência: R2 se configurado, senão local).
+    """
+    return upload_episode_audio_result(date_str, file_path).get("url", "")
 
 
 def main() -> int:
@@ -251,9 +320,13 @@ def main() -> int:
     parser.add_argument("--date", required=True, help="YYYY-MM-DD")
     parser.add_argument("--file", help="Caminho do MP3 (opcional se audio/{date}.mp3 existir)")
     args = parser.parse_args()
-    url = upload_episode_audio(args.date, Path(args.file) if args.file else None)
+    res = upload_episode_audio_result(args.date, Path(args.file) if args.file else None)
+    url = res.get("url", "")
     if not url:
         return 1
+    if not res.get("r2_uploaded"):
+        print(f"Resultado URL (espelho local apenas, R2 pendente): {url}")
+        return 2
     print(f"Resultado URL: {url}")
     return 0
 

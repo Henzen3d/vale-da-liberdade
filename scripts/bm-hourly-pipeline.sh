@@ -18,14 +18,16 @@
 
 set -u
 
-WORK_DIR="/home/osmar/web-jornal-vale-da-liberdade"
-HERMES_PY="/home/osmar/.hermes/hermes-agent/venv/bin/python3"
-PROJECT_PY="$WORK_DIR/.venv/bin/python3"
-LOG_DIR="$WORK_DIR/logs"
+WORK_DIR="${WORK_DIR:-/home/osmar/web-jornal-vale-da-liberdade}"
+HERMES_PY="${HERMES_PY:-/home/osmar/.hermes/hermes-agent/venv/bin/python3}"
+PROJECT_PY="${PROJECT_PY:-$WORK_DIR/.venv/bin/python3}"
+LOG_DIR="${LOG_DIR:-$WORK_DIR/logs}"
+MOCKUP_LOCK="${MOCKUP_LOCK:-/tmp/vale-bm-mockup.lock}"
 
 # 3300s = 55 min. Folga antes do kill do Hermes (hourly self-caps mesmo se o daily for 7200s).
-BUDGET_S=3300
-MOCKUP_MIN_S=900
+BUDGET_S="${BUDGET_S:-3300}"
+QUEUE_MIN_S="${QUEUE_MIN_S:-60}"
+MOCKUP_MIN_S="${MOCKUP_MIN_S:-900}"
 
 cd "$WORK_DIR"
 mkdir -p "$LOG_DIR"
@@ -38,6 +40,11 @@ if [ -f "$WORK_DIR/.env" ]; then
   set +a
 fi
 
+# ------------------------------------------------------------------------------
+# BLINDAGEM: Validar interpretadores Python antes de usar
+# Se HERMES_PY sumiu (update do Hermes Agent, venv recriado), faz fallback para
+# PROJECT_PY. Sem Python válido, aborta com mensagem clara em vez de erro críptico.
+# ------------------------------------------------------------------------------
 if [[ ! -x "$HERMES_PY" ]]; then
   echo "WARN: HERMES_PY não encontrado ou não-executável: $HERMES_PY" >&2
   if [[ -x "$PROJECT_PY" ]]; then
@@ -57,24 +64,6 @@ remain() {
 }
 
 # ------------------------------------------------------------------------------
-# BLINDAGEM: Validar interpretadores Python antes de usar (adicionado 2026-09-08)
-# Se HERMES_PY sumiu (update do Hermes Agent, venv recriado), faz fallback para
-# PROJECT_PY. Sem Python válido, aborta com mensagem clara em vez de erro críptico.
-# ------------------------------------------------------------------------------
-if [[ ! -x "$HERMES_PY" ]]; then
-  echo "WARN: HERMES_PY não encontrado ou não-executável: $HERMES_PY" >&2
-  if [[ -x "$PROJECT_PY" ]]; then
-    echo "WARN: Usando fallback PROJECT_PY=$PROJECT_PY para monitor+pipeline" >&2
-    HERMES_PY="$PROJECT_PY"
-  else
-    echo "FATAL: Nenhum Python válido encontrado (HERMES_PY=$HERMES_PY, PROJECT_PY=$PROJECT_PY)" >&2
-    exit 1
-  fi
-fi
-
-echo "[bm-hourly] $(date '+%F %T') HERMES_PY=$HERMES_PY PROJECT_PY=$PROJECT_PY" >&2
-
-# ------------------------------------------------------------------------------
 # ETAPA 1: Monitor RSS ANCAPSU -> Fila de episódios (Ambiente Hermes)
 # ------------------------------------------------------------------------------
 set +e
@@ -89,10 +78,12 @@ fi
 # ETAPA 2: Processamento da Fila (Áudio / Metadados / Site) (Ambiente Hermes)
 # ------------------------------------------------------------------------------
 QUEUE_RC=0
+QUEUE_STATUS="ok"
 LEFT=$(remain)
 HOURLY_LOG="$LOG_DIR/bm-hourly.log"
-if [[ "$LEFT" -lt 60 ]]; then
-  echo "WARN: sem tempo para process-queue (restam ${LEFT}s) — próximo tick" >&2
+if [[ "$LEFT" -lt "$QUEUE_MIN_S" ]]; then
+  QUEUE_STATUS="skipped_budget"
+  echo "WARN: sem tempo para process-queue (restam ${LEFT}s) — próximo tick" | tee -a "$HOURLY_LOG" >&2
 else
   TICK_LOG=$(mktemp)
   set +e
@@ -100,13 +91,24 @@ else
   QUEUE_RC=$?
   set -e
   cat "$TICK_LOG" >> "$HOURLY_LOG"
-  if [[ "$QUEUE_RC" -eq 124 ]]; then
-    echo "WARN: process-queue parado no orçamento Hermes — próximo tick retoma" >&2
+  if [[ "$QUEUE_RC" -eq 124 || "$QUEUE_RC" -eq 137 ]]; then
+    QUEUE_STATUS="budget_timeout"
+    echo "WARN: process-queue parado no orçamento Hermes (timeout rc=$QUEUE_RC) — próximo tick retoma" | tee -a "$HOURLY_LOG" >&2
     QUEUE_RC=0
+  elif [[ "$QUEUE_RC" -ne 0 ]]; then
+    QUEUE_STATUS="error"
+    echo "WARN: process-queue falhou (exit $QUEUE_RC)" | tee -a "$HOURLY_LOG" >&2
+  elif grep -q 'Limite de tentativas excedido' "$TICK_LOG"; then
+    QUEUE_STATUS="exhausted"
+  elif grep -qE 'restantes_pendentes=[1-9]' "$TICK_LOG"; then
+    QUEUE_STATUS="pending_budget"
+  else
+    QUEUE_STATUS="finished"
   fi
+  echo "[bm-hourly] queue_status=$QUEUE_STATUS queue_rc=$QUEUE_RC" >> "$HOURLY_LOG"
   # Telegram (no_agent) recebe só este recorte. Passo a passo fica em logs/bm-hourly.log.
-  if grep -qE 'Processando:|Pipeline concluído|❌ |FALHA' "$TICK_LOG"; then
-    grep -E '📋 |🎬 Processando|✅ Pipeline concluído|❌ |⏳ FALHA|✅ .+ vídeo\(s\) processado' "$TICK_LOG" | head -20
+  if grep -qE 'Processando:|Pipeline concluído|Duplicata descartada|Resumo da rodada|Limite de tentativas excedido|❌ |FALHA' "$TICK_LOG"; then
+    grep -E '📋 |🎬 Processando|✅ Pipeline concluído|⏭️  Duplicata descartada|📊 Resumo da rodada|❌ |⏳ |✅ .+ vídeo\(s\) processado' "$TICK_LOG" | head -20
   fi
   rm -f "$TICK_LOG"
 fi
@@ -117,26 +119,27 @@ fi
 # ------------------------------------------------------------------------------
 LEFT=$(remain)
 if [[ -f "$WORK_DIR/.pause-youtube-video" ]]; then
-  echo "WARN: produção de vídeo pausada ($(tr '\n' ' ' < "$WORK_DIR/.pause-youtube-video")) — pulando mockup/upload" >&2
+  echo "WARN: produção de vídeo pausada ($(tr '\n' ' ' < "$WORK_DIR/.pause-youtube-video")) — pulando mockup/upload" | tee -a "$HOURLY_LOG" >&2
 elif [[ ! -x "$PROJECT_PY" ]]; then
-  echo "WARN: venv do projeto sem python ($PROJECT_PY nao encontrado) — pulando video mockup" >&2
+  echo "WARN: venv do projeto sem python ($PROJECT_PY nao encontrado) — pulando video mockup" | tee -a "$HOURLY_LOG" >&2
 elif [[ "$LEFT" -lt "$MOCKUP_MIN_S" ]]; then
-  echo "WARN: pulando mockup nesta rodada (restam ${LEFT}s < ${MOCKUP_MIN_S}s) — próximo tick" >&2
+  echo "WARN: pulando mockup nesta rodada (restam ${LEFT}s < ${MOCKUP_MIN_S}s) — próximo tick" | tee -a "$HOURLY_LOG" >&2
 else
   # GUARD: nunca rodar 2 mockups em paralelo (mesmo work dir/output → conflito de webm).
-  # Se um mockup manual ou do tick anterior ainda roda, pula e deixa o outro terminar.
-  if ! flock -n /tmp/vale-bm-mockup.lock -c "echo mockup-ok" >/dev/null 2>&1; then
-    echo "WARN: outro bm_mockup_video já em execução (lock /tmp/vale-bm-mockup.lock) — pulando nesta rodada" >&2
-  else
-    set +e
-    flock /tmp/vale-bm-mockup.lock -c "timeout --kill-after=30s ${LEFT}s \"$PROJECT_PY\" scripts/bm_mockup_video.py --pending --upload --privacy public --max 1 --days 2" >>"$HOURLY_LOG" 2>&1
-    VIDEO_RC=$?
-    set -e
-    if [[ "$VIDEO_RC" -eq 124 ]]; then
-      echo "WARN: bm_mockup_video parado no orçamento Hermes (fila audio rc=$QUEUE_RC)" >&2
-    elif [[ "$VIDEO_RC" -ne 0 ]]; then
-      echo "WARN: bm_mockup_video exit $VIDEO_RC (fila audio rc=$QUEUE_RC)" >&2
-    fi
+  # Aquisição única sem espera mantida durante toda a execução do vídeo.
+  set +e
+  (
+    flock -n 9 || exit 75
+    timeout --kill-after=30s "${LEFT}s" "$PROJECT_PY" scripts/bm_mockup_video.py --pending --upload --privacy public --max 1 --days 2
+  ) 9>"$MOCKUP_LOCK" >>"$HOURLY_LOG" 2>&1
+  VIDEO_RC=$?
+  set -e
+  if [[ "$VIDEO_RC" -eq 75 ]]; then
+    echo "WARN: outro bm_mockup_video já em execução (lock $MOCKUP_LOCK ocupado) — pulando nesta rodada (fila audio status=$QUEUE_STATUS rc=$QUEUE_RC)" | tee -a "$HOURLY_LOG" >&2
+  elif [[ "$VIDEO_RC" -eq 124 || "$VIDEO_RC" -eq 137 ]]; then
+    echo "WARN: bm_mockup_video parado no orçamento Hermes (timeout rc=$VIDEO_RC, fila audio status=$QUEUE_STATUS rc=$QUEUE_RC)" | tee -a "$HOURLY_LOG" >&2
+  elif [[ "$VIDEO_RC" -ne 0 ]]; then
+    echo "WARN: bm_mockup_video falhou exit $VIDEO_RC (fila audio status=$QUEUE_STATUS rc=$QUEUE_RC)" | tee -a "$HOURLY_LOG" >&2
   fi
 fi
 
