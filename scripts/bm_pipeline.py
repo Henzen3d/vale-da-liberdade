@@ -536,6 +536,13 @@ def _register_feed_namespaces(raw_xml: str | None = None) -> list[tuple[str, str
             prefix, uri = ns
             seen_ns.append((prefix, uri))
             if prefix:
+                # Python 3.14+: register_namespace rejeita prefixos no formato
+                # auto-gerado do ElementTree ("ns0", "ns1", ...) — "Prefix format
+                # reserved for internal use". Esses prefixos seguem preservados na
+                # declaração do root via _ensure_declared_namespaces; o registro
+                # global é dispensável para eles.
+                if re.match(r"ns\d+$", prefix):
+                    continue
                 ET.register_namespace(prefix, uri)
     ET.register_namespace("itunes", ITUNES_NS)
     ET.register_namespace("atom", ATOM_NS)
